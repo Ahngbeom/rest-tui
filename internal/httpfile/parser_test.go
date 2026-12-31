@@ -452,7 +452,7 @@ func TestParseVerbatimBody_KeepsHandlerAndIncludeLinesInBody(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	req := f.Requests[0]
-	if want := "intro\n> quoted\n<> x.json\n< ./other\n< {% s %}\ntail"; req.Body != want {
+	if want := "intro\n> quoted\n<> x.json\n< ./other\n< {% s %}\ntail\n"; req.Body != want {
 		t.Errorf("Body = %q, want %q", req.Body, want)
 	}
 	if len(req.Unsupported) != 0 || len(req.Headers) != 1 {
@@ -494,7 +494,7 @@ func TestParseVerbatimBody_TripleHashLineInBodyDoesNotSplit(t *testing.T) {
 	if len(f.Requests) != 1 {
 		t.Fatalf("got %d requests, want 1: %+v", len(f.Requests), f.Requests)
 	}
-	if want := "intro\n### Heading\nmore"; f.Requests[0].Body != want {
+	if want := "intro\n### Heading\nmore\n"; f.Requests[0].Body != want {
 		t.Errorf("Body = %q, want %q", f.Requests[0].Body, want)
 	}
 }
@@ -505,7 +505,35 @@ func TestParseVerbatimBody_LeadingDelimiterStillNamesRequest(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if len(f.Requests) != 1 || f.Requests[0].Name != "Create" || f.Requests[0].Body != "intro\n### Heading" {
-		t.Errorf("Requests = %+v, want one named Create with body %q", f.Requests, "intro\n### Heading")
+	if len(f.Requests) != 1 || f.Requests[0].Name != "Create" || f.Requests[0].Body != "intro\n### Heading\n" {
+		t.Errorf("Requests = %+v, want one named Create with body %q", f.Requests, "intro\n### Heading\n")
+	}
+}
+
+func TestParseRejectsProseAfterBareURL(t *testing.T) {
+	for _, line := range []string{
+		"https://example.com is the staging server",
+		"{{base}}/path\tis an example",
+		"https://example.com/?n={{$random.integer(1, 10)}} trailing prose",
+	} {
+		f, err := Parse([]byte(line + "\n### next\nGET https://example.org"))
+		if err == nil || len(f.ParseErrors) != 1 || f.ParseErrors[0].Line != 1 {
+			t.Errorf("%q: expected an error on line 1, got %v", line, err)
+		}
+		if len(f.Requests) != 1 || f.Requests[0].URL != "https://example.org" {
+			t.Errorf("%q: unexpected requests: %+v", line, f.Requests)
+		}
+	}
+}
+
+func TestTrailingNewlineBelongsToEditBufferOnly(t *testing.T) {
+	src := []byte("POST https://example.org\n\ncontent\n")
+	file, err := Parse(src)
+	if err != nil || file.Requests[0].Body != "content" {
+		t.Fatalf("source block = %+v, err = %v", file, err)
+	}
+	edited, err := ParseVerbatimBody(src)
+	if err != nil || edited.Requests[0].Body != "content\n" {
+		t.Fatalf("edit buffer = %+v, err = %v", edited, err)
 	}
 }

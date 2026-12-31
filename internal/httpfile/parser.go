@@ -172,9 +172,10 @@ func parseBlock(f *File, block []string, lineOffset int, delimiterName string, v
 		req.Headers = append(req.Headers, Header{Name: name, Value: value})
 	}
 
-	// Body: remainder of the block, trimmed of surrounding blank lines.
+	// An edit buffer can contain the final newline of an included file.
+	// Only a source .http block has separator whitespace to trim.
 	if i < len(block) && verbatimBody {
-		req.Body = strings.TrimRight(strings.Join(block[i:], "\n"), "\n \t")
+		req.Body = strings.Join(block[i:], "\n")
 	} else if i < len(block) {
 		body, unsupported := splitResponseHandlers(block[i:])
 		req.Body = strings.TrimRight(strings.Join(body, "\n"), "\n \t")
@@ -292,8 +293,9 @@ func parseRequestLine(line string) (method, url string, ok bool) {
 }
 
 var (
-	schemeRe   = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*://`)
-	hostPathRe = regexp.MustCompile(`^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*(:[0-9]+)?([/?]\S*)?$`)
+	urlPlaceholderRe = regexp.MustCompile(`\{\{[^{}]*\}\}`)
+	schemeRe         = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*://`)
+	hostPathRe       = regexp.MustCompile(`^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*(:[0-9]+)?([/?]\S*)?$`)
 
 	httpVersionSuffixRe = regexp.MustCompile(`(?i)\s+HTTP/[0-9]+(\.[0-9]+)?\s*$`)
 )
@@ -301,10 +303,19 @@ var (
 // looksLikeURL reports whether s is plausibly a request target rather than a
 // stray word or a "Name:value" header.
 func looksLikeURL(s string) bool {
+	// A method-less line may be prose starting with a URL. Spaces inside
+	// placeholders such as {{$random.integer(1, 10)}} are still valid.
+	target := s
+	if strings.ContainsAny(s, " \t") {
+		target = urlPlaceholderRe.ReplaceAllString(s, "x")
+		if strings.ContainsAny(target, " \t") {
+			return false
+		}
+	}
 	if schemeRe.MatchString(s) || strings.HasPrefix(s, "{{") {
 		return true
 	}
-	return hostPathRe.MatchString(s) && strings.ContainsAny(s, ".:/")
+	return hostPathRe.MatchString(target) && strings.ContainsAny(s, ".:/")
 }
 
 // parseHeaderLine parses "Name: value".

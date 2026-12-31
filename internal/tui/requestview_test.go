@@ -1716,3 +1716,87 @@ func TestRequestModel_ChangedEditKeepsTextThatLooksLikeASentinel(t *testing.T) {
 		t.Errorf("headers = %q", m.resolved.Headers)
 	}
 }
+
+func TestApplyEditRejectsNewRequestSeparatedByBlankLine(t *testing.T) {
+	for _, text := range []string{
+		"GET https://example.com\n### second\n\nGET https://example.org",
+		"POST https://example.com\n\nfirst\n### second\n\nhttps://example.org",
+	} {
+		m := includeTestModel(t, "first")
+		before := m.resolved
+		m, _ = m.startEditing()
+		m.editor.SetValue(text)
+		m = m.applyEdit()
+		if !m.editing || m.editError == "" || m.editor.Value() != text || !reflect.DeepEqual(m.resolved, before) {
+			t.Errorf("second request applied without a warning: editing=%v, error=%q", m.editing, m.editError)
+		}
+	}
+}
+
+func TestApplyEditAllowsExistingRequestLikeBody(t *testing.T) {
+	m := includeTestModel(t, "intro\n### Example\n\nGET https://example.org")
+	want := m.resolved.Body
+	m = applyTestEdit(t, m, strings.Replace(serializeRequest(m.resolved), "example.com", "edited.example.com", 1))
+	if m.resolved.Body != want {
+		t.Fatalf("body changed: %q", m.resolved.Body)
+	}
+}
+
+func TestApplyEditFixesURLWithoutResolvingIncludedLiteral(t *testing.T) {
+	m := includeTestModel(t, "value: {{name}}")
+	m.req.URL = "https://{{name}}/path"
+	m.recompute()
+	if m.canSend() {
+		t.Fatal("the URL should still be unresolved")
+	}
+	m = applyTestEdit(t, m, serializeRequest(m.resolved)+"!")
+	if m.canSend() {
+		t.Fatal("editing the body must not unblock the URL")
+	}
+	m = applyTestEdit(t, m, strings.Replace(serializeRequest(m.resolved), "{{name}}", "example.com", 1))
+	if !m.canSend() || m.resolved.Body != "value: {{name}}!" {
+		t.Fatalf("body=%q, missing=%v", m.resolved.Body, m.missingVars)
+	}
+	m = applyTestEdit(t, m, serializeRequest(m.resolved)+" {{name}}")
+	if m.canSend() {
+		t.Fatal("a newly typed copy of the token must block sending")
+	}
+}
+
+func TestApplyEditKeepsBodyPlaceholderBlockedWhenURLIsFixed(t *testing.T) {
+	m := newTestRequestModel(t, httpfile.Request{Method: "POST", URL: "https://{{name}}", Body: "{{name}}"})
+	m = applyTestEdit(t, m, "POST https://example.com\n\n{{name}}")
+	if m.canSend() {
+		t.Fatal("the body variable is still unresolved")
+	}
+}
+
+func TestApplyEditKeepsIncludedTrailingNewlines(t *testing.T) {
+	for _, tc := range []struct{ body, want string }{
+		{"first\n", "second\n"},
+		{"first\n\n", "second\n\n"},
+		{"first\r\n", "second\r\n"},
+		{"first\r\nnext\r\n", "second\r\nnext\r\n"},
+		{"{\"id\":1}\n", "{\n  \"id\": 2\n}\n"},
+	} {
+		m := includeTestModel(t, tc.body)
+		m, _ = m.startEditing()
+		text := strings.Replace(m.editor.Value(), "first", "second", 1)
+		text = strings.Replace(text, "1", "2", 1)
+		m.editor.SetValue(text)
+		m = m.applyEdit()
+		if m.editing || m.resolved.Body != tc.want {
+			t.Errorf("body %q became %q, want %q, error=%q", tc.body, m.resolved.Body, tc.want, m.editError)
+		}
+	}
+}
+
+func TestApplyEditKeepsIncludedMultilineCRLFPlaceholdersLiteral(t *testing.T) {
+	for _, body := range []string{"{{\r\nname\r\n}}\r\n", "{{\r\n$uuid\r\n}}\r\n"} {
+		m := includeTestModel(t, body)
+		m = applyTestEdit(t, m, strings.Replace(serializeRequest(m.resolved), "example.com", "edited.example.com", 1))
+		if !m.canSend() || m.resolved.Body != body {
+			t.Errorf("included %q became %q, missing=%v", body, m.resolved.Body, m.missingVars)
+		}
+	}
+}
