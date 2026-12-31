@@ -43,6 +43,14 @@ type ResolveOptions struct {
 // vars. It returns the resolved request plus the sorted, de-duplicated list
 // of names that could not be resolved anywhere in the request.
 func ResolveRequest(req httpfile.Request, vars map[string]string, opts ResolveOptions) (httpfile.Request, []string) {
+	resolved, missing, _ := ResolveRequestWithBodyMissing(req, vars, opts)
+	return resolved, missing
+}
+
+// ResolveRequestWithBodyMissing also reports variables missing from the body
+// before file expansion. A literal in an included file can share a name with
+// an unresolved placeholder in the URL or a header.
+func ResolveRequestWithBodyMissing(req httpfile.Request, vars map[string]string, opts ResolveOptions) (httpfile.Request, []string, []string) {
 	now := opts.Now
 	if now.IsZero() {
 		now = time.Now()
@@ -76,7 +84,11 @@ func ResolveRequest(req httpfile.Request, vars map[string]string, opts ResolveOp
 			resolved.Headers[i] = httpfile.Header{Name: h.Name, Value: merge(h.Value)}
 		}
 	}
-	resolved.Body = merge(req.Body)
+	var bodyMissing []string
+	resolved.Body, bodyMissing = substituteFunc(req.Body, lookup)
+	for _, name := range bodyMissing {
+		missingSet[name] = true
+	}
 	var missingFiles []string
 	if opts.BaseDir != "" {
 		resolved.Body, missingFiles = includeFiles(resolved.Body, opts.BaseDir)
@@ -84,14 +96,14 @@ func ResolveRequest(req httpfile.Request, vars map[string]string, opts ResolveOp
 	resolved.Unsupported = slices.Clone(req.Unsupported)
 
 	if len(missingSet) == 0 && len(missingFiles) == 0 {
-		return resolved, nil
+		return resolved, nil, nil
 	}
 	missing := make([]string, 0, len(missingSet))
 	for name := range missingSet {
 		missing = append(missing, name)
 	}
 	sort.Strings(missing)
-	return resolved, append(missing, missingFiles...)
+	return resolved, append(missing, missingFiles...), bodyMissing
 }
 
 // includeFiles replaces each `< path` line of body with the file's contents.

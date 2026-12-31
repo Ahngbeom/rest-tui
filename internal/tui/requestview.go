@@ -59,6 +59,7 @@ type requestModel struct {
 
 	resolved     httpfile.Request
 	missingVars  []string
+	bodyMissing  []string
 	blockedFlash bool
 	edited       bool
 	discardArmed bool
@@ -149,7 +150,7 @@ func newRequestModelFromEntryNoSend(entry history.Entry, store *history.Store) r
 // placeholder blocks the send and no dynamic value is regenerated.
 func (m *requestModel) recompute() {
 	if m.fromEntry {
-		m.resolved, m.missingVars = m.req, nil
+		m.resolved, m.missingVars, m.bodyMissing = m.req, nil, nil
 		m.refreshContent()
 		return
 	}
@@ -162,7 +163,7 @@ func (m *requestModel) recompute() {
 		envName = m.envNames[m.envIndex]
 	}
 	vars := env.Merge(m.envSource.Public, m.envSource.Private, envName, fileVars)
-	m.resolved, m.missingVars = env.ResolveRequest(m.req, vars, m.resolveOptions())
+	m.resolved, m.missingVars, m.bodyMissing = env.ResolveRequestWithBodyMissing(m.req, vars, m.resolveOptions())
 	m.refreshContent()
 }
 
@@ -214,7 +215,11 @@ func serializeRequest(req httpfile.Request) string {
 	}
 	if req.Body != "" {
 		b.WriteString("\n")
-		b.WriteString(output.PrettyBody([]byte(req.Body), output.Options{Color: false}))
+		// PrettyBody strips line endings. Restore them, but use one LF per
+		// line because the textarea treats CR and LF as separate newlines.
+		body := output.PrettyBody([]byte(req.Body), output.Options{Color: false})
+		body += req.Body[len(strings.TrimRight(req.Body, "\r\n")):]
+		b.WriteString(strings.ReplaceAll(body, "\r\n", "\n"))
 	}
 	return b.String()
 }
@@ -261,7 +266,24 @@ func (m requestModel) applyEdit() requestModel {
 		return m
 	}
 
+	// Verbatim parsing deliberately keeps Markdown headings in a body.
+	// Check only for *new* request blocks so a pasted request is never
+	// silently sent as payload, even with blank lines after its delimiter.
+	if strings.Contains(value, "###") {
+		blocks, _ := httpfile.Parse([]byte(value))
+		if len(blocks.Requests) > 1 {
+			seed, _ := httpfile.Parse([]byte(m.editSeed))
+			if len(blocks.Requests) > len(seed.Requests) {
+				m.editError = "expected exactly one request; remove the extra request after ###"
+				return m
+			}
+		}
+	}
+
 	parsed := f.Requests[0]
+	if n := strings.Count(m.resolved.Body, "\r\n"); n > 0 && n == strings.Count(m.resolved.Body, "\n") {
+		parsed.Body = strings.ReplaceAll(parsed.Body, "\n", "\r\n")
+	}
 	edited := httpfile.Request{
 		Method:      parsed.Method,
 		URL:         parsed.URL,
@@ -271,7 +293,7 @@ func (m requestModel) applyEdit() requestModel {
 	}
 	opts := m.resolveOptions()
 	opts.BaseDir = ""
-	m.resolved, m.missingVars = resolveNewPlaceholders(m.editSeed, m.missingVars, value, edited, opts)
+	m.resolved, m.missingVars, m.bodyMissing = m.resolveNewPlaceholders(value, edited, opts)
 	m.edited = true
 	m.editing = false
 	m.editError = ""
@@ -284,20 +306,15 @@ func (m requestModel) applyEdit() requestModel {
 // except that placeholders already present in seed stay verbatim: in each of
 // the URL, the header values and the body, the first n occurrences of a token
 // are hidden behind sentinels and restored afterwards, where n is how often
-// that exact token appears in the same part of seed. Tokens whose names are
-// in blocked (the pre-edit missing list) are never hidden, and a blocked
-// missing-file entry is kept while its `< path` line is still in the body.
-// buffer is the text req was parsed from.
-func resolveNewPlaceholders(seed string, blocked []string, buffer string, req httpfile.Request, opts env.ResolveOptions) (httpfile.Request, []string) {
-	blockedSet := map[string]bool{}
-	for _, name := range blocked {
-		blockedSet[name] = true
-	}
-	count := func(texts ...string) map[string]int {
+// that exact token appears in the same part of the seed. The body's own
+// missing names exclude literals read from files. Keep a missing-file
+// entry blocked while its `< path` line is still in the body.
+func (m requestModel) resolveNewPlaceholders(buffer string, req httpfile.Request, opts env.ResolveOptions) (httpfile.Request, []string, []string) {
+	count := func(blocked []string, texts ...string) map[string]int {
 		n := map[string]int{}
 		for _, text := range texts {
 			env.ReplacePlaceholders(text, func(tok, name string) string {
-				if !blockedSet[name] {
+				if !slices.Contains(blocked, name) {
 					n[tok]++
 				}
 				return tok
@@ -306,13 +323,15 @@ func resolveNewPlaceholders(seed string, blocked []string, buffer string, req ht
 		return n
 	}
 	var urlLit, headerLit, bodyLit map[string]int
-	if f, err := httpfile.ParseVerbatimBody([]byte(seed)); err == nil && len(f.Requests) == 1 {
+	if f, err := httpfile.ParseVerbatimBody([]byte(m.editSeed)); err == nil && len(f.Requests) == 1 {
 		s := f.Requests[0]
 		values := make([]string, len(s.Headers))
 		for i, h := range s.Headers {
 			values[i] = h.Value
 		}
-		urlLit, headerLit, bodyLit = count(s.URL), count(values...), count(s.Body)
+		urlLit = count(m.missingVars, s.URL)
+		headerLit = count(m.missingVars, values...)
+		bodyLit = count(m.bodyMissing, s.Body)
 	}
 
 	// The leading "{{" keeps EnsureScheme from prefixing a URL that starts with
@@ -342,7 +361,7 @@ func resolveNewPlaceholders(seed string, blocked []string, buffer string, req ht
 	}
 	masked.Body = hide(req.Body, bodyLit)
 
-	resolved, missing := env.ResolveRequest(masked, nil, opts)
+	resolved, missing, bodyMissing := env.ResolveRequestWithBodyMissing(masked, nil, opts)
 	restore := strings.NewReplacer(pairs...)
 	resolved.URL = restore.Replace(resolved.URL)
 	for i := range resolved.Headers {
@@ -351,13 +370,13 @@ func resolveNewPlaceholders(seed string, blocked []string, buffer string, req ht
 	resolved.Body = restore.Replace(resolved.Body)
 
 	included := env.IncludePaths(req.Body)
-	for _, entry := range blocked {
+	for _, entry := range m.missingVars {
 		path, ok := strings.CutPrefix(entry, env.MissingFilePrefix)
 		if ok && slices.Contains(included, path) && !slices.Contains(missing, entry) {
 			missing = append(missing, entry)
 		}
 	}
-	return resolved, missing
+	return resolved, missing, bodyMissing
 }
 
 func (m requestModel) isEditing() bool { return m.editing }
