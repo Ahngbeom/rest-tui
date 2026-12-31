@@ -1790,3 +1790,13 @@ func TestApplyEditKeepsIncludedTrailingNewlines(t *testing.T) {
 		}
 	}
 }
+
+func TestApplyEditKeepsIncludedMultilineCRLFPlaceholdersLiteral(t *testing.T) {
+	for _, body := range []string{"{{\r\nname\r\n}}\r\n", "{{\r\n$uuid\r\n}}\r\n"} {
+		m := includeTestModel(t, body)
+		m = applyTestEdit(t, m, strings.Replace(serializeRequest(m.resolved), "example.com", "edited.example.com", 1))
+		if !m.canSend() || m.resolved.Body != body {
+			t.Errorf("included %q became %q, missing=%v", body, m.resolved.Body, m.missingVars)
+		}
+	}
+}

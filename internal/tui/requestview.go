@@ -281,9 +281,6 @@ func (m requestModel) applyEdit() requestModel {
 	}
 
 	parsed := f.Requests[0]
-	if n := strings.Count(m.resolved.Body, "\r\n"); n > 0 && n == strings.Count(m.resolved.Body, "\n") {
-		parsed.Body = strings.ReplaceAll(parsed.Body, "\n", "\r\n")
-	}
 	edited := httpfile.Request{
 		Method:      parsed.Method,
 		URL:         parsed.URL,
@@ -293,7 +290,14 @@ func (m requestModel) applyEdit() requestModel {
 	}
 	opts := m.resolveOptions()
 	opts.BaseDir = ""
+	// Match included literals against the LF editor seed first. Restoring
+	// CRLF earlier makes a multiline token look newly typed.
+	crlf := strings.Count(m.resolved.Body, "\r\n")
+	useCRLF := crlf > 0 && crlf == strings.Count(m.resolved.Body, "\n")
 	m.resolved, m.missingVars, m.bodyMissing = m.resolveNewPlaceholders(value, edited, opts)
+	if useCRLF {
+		m.resolved.Body = strings.ReplaceAll(m.resolved.Body, "\n", "\r\n")
+	}
 	m.edited = true
 	m.editing = false
 	m.editError = ""
